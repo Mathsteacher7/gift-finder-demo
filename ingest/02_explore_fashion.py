@@ -19,6 +19,7 @@ Run:  python ingest/02_explore_fashion.py
 Data: Studeni/AMAZON-Products-2023 on Hugging Face (cached after first download).
 """
 
+import ast
 import json
 from collections import Counter
 
@@ -53,15 +54,17 @@ def size(x) -> int:
 
 
 def parse_details(d) -> dict:
-    """`details` can arrive as a dict or a JSON string. Return a dict either way."""
+    """`details` arrives as a string. In this dataset it is a Python dict literal
+    (single quotes), which JSON can't read, so try JSON first, then a safe literal parse."""
     if isinstance(d, dict):
         return d
     if isinstance(d, str):
-        try:
-            parsed = json.loads(d)
-            return parsed if isinstance(parsed, dict) else {}
-        except json.JSONDecodeError:
-            return {}
+        for parser in (json.loads, ast.literal_eval):
+            try:
+                parsed = parser(d)
+                return parsed if isinstance(parsed, dict) else {}
+            except (ValueError, SyntaxError):
+                continue
     return {}
 
 
@@ -92,11 +95,11 @@ def main() -> None:
 
     section("2. Gift fit: size-free products (keyword estimate)")
     titles = fa["title"].fillna("").str.lower()
-    pattern = r"\b(" + "|".join(SIZE_FREE_KEYWORDS) + r")s?\b"
-    fa["size_free_guess"] = titles.str.contains(pattern, regex=True)
+    core = "|".join(SIZE_FREE_KEYWORDS)
+    fa["size_free_guess"] = titles.str.contains(rf"\b(?:{core})s?\b", regex=True)
     share = fa["size_free_guess"].mean()
     print(f"Likely size-free: {fa['size_free_guess'].sum():,} ({share:.0%})")
-    matches = titles.str.extract(pattern, expand=False).dropna()
+    matches = titles.str.extract(rf"\b({core})s?\b", expand=False).dropna()
     print("\nMost common size-free types:")
     print(matches.value_counts().head(15).to_string())
     print("\nTop subcategories from the `categories` field:")
@@ -106,14 +109,36 @@ def main() -> None:
     section("3. Text available for embeddings")
     print(f"With features:     {(fa['features'].map(size) > 0).mean():.0%}")
     print(f"With description:  {(fa['description'].map(size) > 0).mean():.0%}")
+    # A list holding only empty strings still has length > 0, so also count real characters.
+    def text_chars(x) -> int:
+        if x is None:
+            return 0
+        if isinstance(x, str):
+            return len(x.strip())
+        try:
+            return sum(len(str(item).strip()) for item in x)
+        except TypeError:
+            return 0
+    print(f"Features with real text (20+ chars):    {(fa['features'].map(text_chars) >= 20).mean():.0%}")
+    print(f"Description with real text (20+ chars): {(fa['description'].map(text_chars) >= 20).mean():.0%}")
+    print(f"Sample features:    {repr(fa['features'].iloc[0])[:200]}")
+    print(f"Sample description: {repr(fa['description'].iloc[0])[:200]}")
     print(f"Median title length (chars): {int(fa['title'].fillna('').str.len().median())}")
 
     section("4. Attributes already in `details`")
+    first = fa["details"].iloc[0]
+    print(f"Raw type: {type(first).__name__}")
+    print(f"Raw sample: {repr(first)[:300]}\n")
     keys = Counter()
     for d in fa["details"]:
         keys.update(parse_details(d).keys())
     for key, count in keys.most_common(15):
         print(f"  {key:<35} {count / len(fa):.0%}")
+
+    departments = Counter(parse_details(d).get("Department", "(missing)") for d in fa["details"])
+    print("\nTop `Department` values (who the product is for):")
+    for value, count in departments.most_common(10):
+        print(f"  {str(value):<35} {count:,}")
 
     section("Sample products")
     sample = fa.sample(10, random_state=2)
